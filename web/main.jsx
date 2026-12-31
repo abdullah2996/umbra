@@ -21,7 +21,15 @@ const api = async (path, body) => {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await r.json();
-  if (!r.ok) throw Error(data.message || r.statusText);
+  if (r.status === 401 && path !== "login") {
+    sessionStorage.removeItem("token");
+    sessionStorage.removeItem("role");
+    location.reload();
+  }
+  if (!r.ok)
+    throw Object.assign(Error(data.message || r.statusText), {
+      status: r.status,
+    });
   return data;
 };
 const selection = createSlice({
@@ -533,16 +541,22 @@ function Desk({ role, logout }) {
   useEffect(() => {
     run(async () => set(await api("api/sky")));
   }, []);
+  const slot = "pending:" + role + ":" + id;
+  const pending = sessionStorage.getItem(slot);
+  const send = (body) =>
+    run(async () => {
+      sessionStorage.setItem(slot, JSON.stringify(body));
+      try {
+        await api("api/night/" + id, body);
+        sessionStorage.removeItem(slot);
+        await refresh();
+      } catch (e) {
+        if (e.status < 500) sessionStorage.removeItem(slot);
+        throw e;
+      }
+    });
   const command = (body) =>
-    run(async () =>
-      update(
-        await api("api/night/" + id, {
-          ...body,
-          key: crypto.randomUUID(),
-          version: night.version,
-        }),
-      ),
-    );
+    send({ ...body, key: crypto.randomUUID(), version: night.version });
   return (
     <main className="container py-4">
       <header>
@@ -582,6 +596,14 @@ function Desk({ role, logout }) {
           {msg || error} <button onClick={refresh}>Refresh</button>
         </p>
       )}
+      {pending && (
+        <p role="status">
+          A command is awaiting confirmation.{" "}
+          <button onClick={() => send(JSON.parse(pending))}>
+            Retry safely
+          </button>
+        </p>
+      )}
       {world && night ? (
         <Night.Provider value={{ world, night, role, id, run, command }}>
           <p>
@@ -607,6 +629,7 @@ function App() {
       role={role}
       logout={() => {
         sessionStorage.clear();
+        store.dispatch(selection.actions.set([]));
         enter("");
       }}
     />

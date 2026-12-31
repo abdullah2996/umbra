@@ -63,6 +63,13 @@ export async function init() {
   if (cache)
     void cache.connect().catch(() => console.warn("Cache unavailable"));
 }
+const canonical = (c: Command) =>
+  JSON.stringify(
+    Object.entries(c)
+      .filter(([, v]) => v !== undefined)
+      .map(([k, v]) => [k, k === "sites" ? [...v].sort() : v])
+      .sort(),
+  );
 @Injectable()
 export class Ledger {
   private tail = Promise.resolve();
@@ -72,25 +79,27 @@ export class Ledger {
       .find({ where: { campaign: id }, order: { version: "ASC" } });
   }
   async read(id: string, cut?: number) {
-    const k = "campaign:" + id;
-    const cached = cache?.isReady ? await cache.get(k).catch(() => null) : null;
-    if (cached) {
-      hits.inc({ result: "hit" });
-      return JSON.parse(cached);
-    }
-    hits.inc({ result: "miss" });
     let state =
       (await db.getRepository(Campaign).findOneBy({ id }))?.state ?? opening();
     if (cut !== undefined) {
       if (!Number.isInteger(cut) || cut < 0 || cut > state.version)
         throw new BadRequestException("Unknown version");
       state =
-        (await this.events(id)).filter((e) => e.version <= cut).at(-1)
-          ?.snapshot ?? opening();
+        (await this.events(id)).find((e) => e.version === cut)?.snapshot ??
+        opening();
     }
+    const key = `campaign:${id}:v${state.version}`;
+    const cached = cache?.isReady
+      ? await cache.get(key).catch(() => null)
+      : null;
+    if (cached) {
+      hits.inc({ result: "hit" });
+      return JSON.parse(cached);
+    }
+    hits.inc({ result: "miss" });
     const data = view(state);
     if (cache?.isReady)
-      await cache.set(k, JSON.stringify(data), { EX: 20 }).catch(() => null);
+      await cache.set(key, JSON.stringify(data), { EX: 300 }).catch(() => null);
     return data;
   }
   async apply(id: string, c: Command, actor: string) {
@@ -109,9 +118,9 @@ export class Ledger {
         const journal = manager.getRepository(Decision);
         const prev = await journal.findOneBy({ campaign: id, key: c.key });
         if (prev) {
-          if (prev.actor !== actor || prev.command.action !== c.action)
+          if (prev.actor !== actor || canonical(prev.command) !== canonical(c))
             throw new ConflictException("Key taken");
-          return view(night.state);
+          return view(prev.snapshot);
         }
         night.state = decide(night.state, c, actor);
         await repo.save(night);
@@ -134,7 +143,6 @@ export class Ledger {
       );
     const state = await op;
     commits.inc({ action: c.action });
-    if (cache?.isReady) await cache.del("campaign:" + id).catch(() => null);
     return state;
   }
 }

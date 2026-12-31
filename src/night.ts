@@ -52,6 +52,18 @@ export function decide(before: State, c: Command, actor: string): State {
     throw new ForbiddenException();
   if (c.version !== before.version)
     throw new ConflictException("Campaign changed");
+  const allowed: Record<string, string[]> = {
+    plan: ["sites"],
+    lock: [],
+    report: ["station", "kind", "revision", "start", "end"],
+    seal: [],
+  };
+  const extra = Object.entries(c).some(
+    ([k, v]) =>
+      v !== undefined &&
+      !["key", "version", "action", ...allowed[c.action]].includes(k),
+  );
+  if (extra) throw new BadRequestException("Field not allowed for this action");
   const state = structuredClone(before);
   if (c.action === "plan" && state.phase === "Draft") {
     state.sites = evaluate(sky, c.sites ?? []).sites;
@@ -71,11 +83,13 @@ export function decide(before: State, c: Command, actor: string): State {
       throw new BadRequestException("Invalid observation");
     if (
       c.kind === "HIT" &&
-      (c.start == null || c.end == null || c.end < c.start)
+      (c.start == null || c.end == null || c.end <= c.start)
     )
       throw new BadRequestException("Invalid contacts");
+    if (c.kind !== "HIT" && (c.start != null || c.end != null))
+      throw new BadRequestException("MISS and CLOUD carry no contacts");
     const prior = state.reports.find((r) => r.station === c.station);
-    if (prior && prior.revision > c.revision)
+    if (c.revision !== (prior?.revision ?? 0) + 1)
       throw new ConflictException("Revision conflict");
     state.reports = state.reports.filter((r) => r.station !== c.station);
     state.reports.push({
@@ -88,7 +102,7 @@ export function decide(before: State, c: Command, actor: string): State {
   } else if (
     c.action === "seal" &&
     state.phase === "Live" &&
-    state.reports.length
+    state.reports.length === state.sites.length
   ) {
     state.phase = "Sealed";
   } else throw new ConflictException("Action unavailable");
