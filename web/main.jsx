@@ -6,7 +6,16 @@ import React, {
   useContext,
 } from "react";
 import { createRoot } from "react-dom/client";
-import { HashRouter, Routes, Route, NavLink } from "react-router-dom";
+import {
+  HashRouter,
+  Routes,
+  Route,
+  NavLink,
+  Navigate,
+  useParams,
+  useNavigate,
+  useSearchParams,
+} from "react-router-dom";
 import { Provider, useSelector, useDispatch } from "react-redux";
 import { configureStore, createSlice } from "@reduxjs/toolkit";
 import "bootstrap/dist/css/bootstrap.min.css";
@@ -21,7 +30,16 @@ const api = async (path, body) => {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await r.json();
-  if (!r.ok) throw Error(data.message || r.statusText);
+  if (r.status === 401 && path !== "login") {
+    sessionStorage.removeItem("token");
+    sessionStorage.removeItem("role");
+    sessionStorage.notice = "Your session expired. Sign in again.";
+    location.reload();
+  }
+  if (!r.ok)
+    throw Object.assign(Error(data.message || r.statusText), {
+      status: r.status,
+    });
   return data;
 };
 const selection = createSlice({
@@ -39,20 +57,68 @@ const pct = (n) => (100 * n).toFixed(1) + "%";
 function useNight(id) {
   const [night, set] = useState(null),
     [error, fail] = useState("");
+  const accept = (next) =>
+    set((old) => (old && next.version < old.version ? old : next));
   const refresh = () =>
     api("api/night/" + id)
-      .then((s) => {
-        set(s);
+      .then((next) => {
+        accept(next);
         fail("");
       })
       .catch((e) => fail(e.message));
   useEffect(() => {
-    set(null);
     refresh();
-    const t = setInterval(refresh, 5000);
-    return () => clearInterval(t);
+    const timer = setInterval(refresh, 5000);
+    return () => clearInterval(timer);
   }, [id]);
-  return { night, error, refresh, set };
+  return { night, error, refresh };
+}
+function PlanDiff({ saved, ids, phase }) {
+  const [scores, set] = useState({});
+  useEffect(() => {
+    let alive = true;
+    const score = (list) =>
+      list.length
+        ? api("api/score?sites=" + list.join(",")).catch(() => null)
+        : Promise.resolve(null);
+    Promise.all([score(saved), score(ids)]).then(
+      ([before, after]) => alive && set({ before, after }),
+    );
+    return () => (alive = false);
+  }, [saved.join(), ids.join()]);
+  const added = ids.filter((i) => !saved.includes(i));
+  const removed = saved.filter((i) => !ids.includes(i));
+  const { before, after } = scores;
+  const column = (title, list, plan) => (
+    <div className="col-sm-6">
+      <h4>{title}</h4>
+      <p>{list.join(", ") || "No sites"}</p>
+      <strong>{plan ? plan.score.toFixed(6) : "No valid score"}</strong>
+    </div>
+  );
+  return (
+    <div className="panel" aria-live="polite">
+      <div className="row">
+        {column(
+          phase === "Draft" ? "Saved plan" : "Locked network",
+          saved,
+          before,
+        )}
+        {column(
+          added.length || removed.length ? "Unsaved preview" : "Selection",
+          ids,
+          after,
+        )}
+      </div>
+      <p>
+        Added: {added.join(", ") || "none"} · Removed:{" "}
+        {removed.join(", ") || "none"}
+        {before &&
+          after &&
+          ` · Score change: ${(after.score - before.score).toFixed(6)}`}
+      </p>
+    </div>
+  );
 }
 function Login({ enter }) {
   const [name, user] = useState("director"),
@@ -64,6 +130,7 @@ function Login({ enter }) {
       const info = await api("login", { name, password });
       sessionStorage.token = info.token;
       sessionStorage.role = info.role;
+      sessionStorage.removeItem("notice");
       enter(info.role);
     } catch (x) {
       msg(x.message);
@@ -71,6 +138,7 @@ function Login({ enter }) {
   }
   return (
     <main className="container auth">
+      {sessionStorage.notice && <p role="status">{sessionStorage.notice}</p>}
       <small>OBSERVATION NETWORK / 01</small>
       <h1>Umbra</h1>
       <p>One star. Twelve telescopes. A moving shadow.</p>
@@ -191,6 +259,13 @@ function Planner() {
     [world, ids],
   );
   const choose = (sites) => dispatch(selection.actions.set(sites));
+  const latest = (site) => {
+    if (!night.sites.includes(site)) return "Not deployed";
+    const r = night.reports.find((x) => x.station === site);
+    if (!r) return "Pending";
+    const contacts = r.kind === "HIT" ? ` ${r.start} to ${r.end} local` : "";
+    return `${r.kind} v${r.revision}${contacts}`;
+  };
   return (
     <div className="row g-4">
       <section className="col-lg-7">
@@ -208,7 +283,7 @@ function Planner() {
         </div>
         <SkyMap world={world} ids={ids} h={world.hypotheses[which]} />
         <p>
-          Amber stations are selected. The band shows the path of the candidate
+          Gold stations are selected. The band shows the path of the candidate
           disk.
         </p>
         <div className="panel">
@@ -299,7 +374,14 @@ function Planner() {
         </div>
       </section>
       <section className="col-lg-5">
-        <h2>Station selection</h2>
+        <h2>Plan comparison</h2>
+        <PlanDiff saved={night.sites} ids={ids} phase={night.phase} />
+        <p>
+          {world.model.version} · Brier {world.model.brier.toFixed(4)}
+        </p>
+      </section>
+      <section className="col-12">
+        <h2>Station inspector</h2>
         <p>Exclude a station to rerun the search without it.</p>
         <div className="table-responsive">
           <table>
@@ -310,6 +392,9 @@ function Planner() {
                 <th>Zone</th>
                 <th>Cost</th>
                 <th>Clear</th>
+                <th>Contact at {world.hypotheses[which].id} (network ms)</th>
+                <th>Cloud / humidity / wind</th>
+                <th>Latest report</th>
                 <th>Exclude</th>
               </tr>
             </thead>
@@ -329,6 +414,15 @@ function Planner() {
                   <td>{s.cost}</td>
                   <td>{pct(s.p)}</td>
                   <td>
+                    {s.predictions[which]
+                      ? `${s.predictions[which].start} to ${s.predictions[which].end}`
+                      : "Miss"}
+                  </td>
+                  <td>
+                    {s.cloud}% / {s.humidity}% / {s.wind} m/s
+                  </td>
+                  <td>{latest(s.id)}</td>
+                  <td>
                     <input
                       aria-label={"Exclude " + s.id}
                       type="checkbox"
@@ -347,9 +441,6 @@ function Planner() {
             </tbody>
           </table>
         </div>
-        <p>
-          {world.model.version} · Brier {world.model.brier.toFixed(4)}
-        </p>
       </section>
     </div>
   );
@@ -431,7 +522,14 @@ function Capture() {
 function Evidence() {
   const { night, id, run } = useContext(Night);
   const [past, show] = useState(null),
-    [events, list] = useState([]);
+    [events, list] = useState([]),
+    [query, setQuery] = useSearchParams();
+  const at = query.get("v");
+  useEffect(() => {
+    show(null);
+    if (at !== null)
+      run(async () => show(await api("api/night/" + id + "?at=" + at)));
+  }, [id, at]);
   useEffect(() => {
     run(async () => list(await api("api/night/" + id + "/events")));
   }, [id, night.version]);
@@ -455,7 +553,9 @@ function Evidence() {
   return (
     <div className="row">
       <section className="col-md-7">
-        <h2>Evidence at v{s.version}</h2>
+        <h2>
+          {past ? "Historical view" : "Live evidence"}: {id} v{s.version}
+        </h2>
         <label>
           Evidence set
           <select value={omit} onChange={(e) => select(e.target.value)}>
@@ -489,7 +589,7 @@ function Evidence() {
       </section>
       <section className="col-md-5">
         <h2>Decision history</h2>
-        <button onClick={() => show(null)}>Live</button>
+        <button onClick={() => setQuery({})}>Live</button>
         <a
           download={id + ".json"}
           href={
@@ -501,13 +601,7 @@ function Evidence() {
         </a>
         {events.map((e) => (
           <div key={e.seq}>
-            <button
-              onClick={() =>
-                run(async () =>
-                  show(await api("api/night/" + id + "?at=" + e.version)),
-                )
-              }
-            >
+            <button onClick={() => setQuery({ v: e.version })}>
               v{e.version}
             </button>
             {e.actor} / {e.command.action} {e.command.station}
@@ -517,11 +611,71 @@ function Evidence() {
     </div>
   );
 }
+function Publication() {
+  const { night, world, id, run } = useContext(Night);
+  const [review, set] = useState(null);
+  useEffect(() => {
+    run(async () =>
+      set(await api(`api/night/${id}/review?at=${night.version}`)),
+    );
+  }, [id, night.version]);
+  if (!review) return <p>Preparing the publication…</p>;
+  const top = review.ranking[0];
+  return (
+    <article className="paper">
+      <small>
+        Release {id} · v{night.version} · {world.model.version}
+      </small>
+      <h2>{night.phase === "Sealed" ? "Publication" : "Provisional draft"}</h2>
+      <p className="statement">
+        {review.verdict === "Inconclusive"
+          ? `Inconclusive. No disk meets the support rule; ${top.id} leads at ${pct(top.p)}.`
+          : `Within the ${review.ranking.length} candidate disks considered, ${top.id} (centre ${top.centre} km, radius ${top.radius} km) is supported with probability ${pct(top.p)}. This is a selection from a synthetic set, not a direct measurement of the radius.`}
+      </p>
+      <SkyMap world={world} ids={night.sites} h={top} />
+      <h3>Supporting measurements</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Station</th>
+            <th>Reading</th>
+            <th>Local start, end (ms)</th>
+            <th>Clock offset (ms)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {night.reports.map((r) => (
+            <tr key={r.station}>
+              <td>{r.station}</td>
+              <td>
+                {r.kind} v{r.revision}
+              </td>
+              <td>{r.kind === "HIT" ? `${r.start}, ${r.end}` : "none"}</td>
+              <td>{world.stations.find((x) => x.id === r.station).clock}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <h3>Remaining uncertainty</h3>
+      <ul>
+        {review.ranking.map((h) => (
+          <li key={h.id}>
+            {h.id}: {(100 * h.p).toFixed(3)}%
+          </li>
+        ))}
+      </ul>
+      <button className="no-print" onClick={() => window.print()}>
+        Print
+      </button>
+    </article>
+  );
+}
 function Desk({ role, logout }) {
-  const [id, change] = useState(localStorage.campaign || "eclipse"),
-    [world, set] = useState(null),
+  const { id } = useParams(),
+    navigate = useNavigate();
+  const [world, set] = useState(null),
     [msg, tell] = useState("");
-  const { night, error, refresh, set: update } = useNight(id);
+  const { night, error, refresh } = useNight(id);
   async function run(fn) {
     try {
       tell("");
@@ -531,18 +685,26 @@ function Desk({ role, logout }) {
     }
   }
   useEffect(() => {
+    localStorage.campaign = id;
+    store.dispatch(selection.actions.set([]));
     run(async () => set(await api("api/sky")));
   }, []);
+  const slot = "pending:" + role + ":" + id;
+  const pending = sessionStorage.getItem(slot);
+  const send = (body) =>
+    run(async () => {
+      sessionStorage.setItem(slot, JSON.stringify(body));
+      try {
+        await api("api/night/" + id, body);
+        sessionStorage.removeItem(slot);
+        await refresh();
+      } catch (e) {
+        if (e.status < 500) sessionStorage.removeItem(slot);
+        throw e;
+      }
+    });
   const command = (body) =>
-    run(async () =>
-      update(
-        await api("api/night/" + id, {
-          ...body,
-          key: crypto.randomUUID(),
-          version: night.version,
-        }),
-      ),
-    );
+    send({ ...body, key: crypto.randomUUID(), version: night.version });
   return (
     <main className="container py-4">
       <header>
@@ -550,9 +712,7 @@ function Desk({ role, logout }) {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            localStorage.campaign = e.target.campaign.value;
-            change(localStorage.campaign);
-            store.dispatch(selection.actions.set([]));
+            navigate("/c/" + e.target.campaign.value);
           }}
         >
           <input
@@ -568,11 +728,12 @@ function Desk({ role, logout }) {
       </header>
       <nav>
         {[
-          ["/", "Plan"],
+          ["", "Plan"],
           ["/capture", "Observe"],
           ["/evidence", "Reconstruct"],
+          ["/publication", "Publication"],
         ].map(([path, title]) => (
-          <NavLink key={path} to={path}>
+          <NavLink key={path} to={"/c/" + id + path} end>
             {title}
           </NavLink>
         ))}
@@ -582,16 +743,25 @@ function Desk({ role, logout }) {
           {msg || error} <button onClick={refresh}>Refresh</button>
         </p>
       )}
+      {pending && (
+        <p role="status">
+          A command is awaiting confirmation.{" "}
+          <button onClick={() => send(JSON.parse(pending))}>
+            Retry safely
+          </button>
+        </p>
+      )}
       {world && night ? (
         <Night.Provider value={{ world, night, role, id, run, command }}>
           <p>
             {id} / {night.phase} / v{night.version} ·{" "}
             {night.sites.join(", ") || "No saved sites"}
           </p>
-          <Routes key={id}>
+          <Routes>
             <Route path="/" element={<Planner />} />
-            <Route path="/capture" element={<Capture />} />
-            <Route path="/evidence" element={<Evidence />} />
+            <Route path="capture" element={<Capture />} />
+            <Route path="evidence" element={<Evidence />} />
+            <Route path="publication" element={<Publication />} />
           </Routes>
         </Night.Provider>
       ) : (
@@ -600,16 +770,34 @@ function Desk({ role, logout }) {
     </main>
   );
 }
+function Campaign(props) {
+  const { id } = useParams();
+  return <Desk key={id} {...props} />;
+}
 function App() {
   const [role, enter] = useState(sessionStorage.role);
   return role ? (
-    <Desk
-      role={role}
-      logout={() => {
-        sessionStorage.clear();
-        enter("");
-      }}
-    />
+    <Routes>
+      <Route
+        path="/c/:id/*"
+        element={
+          <Campaign
+            role={role}
+            logout={() => {
+              sessionStorage.clear();
+              store.dispatch(selection.actions.set([]));
+              enter("");
+            }}
+          />
+        }
+      />
+      <Route
+        path="*"
+        element={
+          <Navigate to={"/c/" + (localStorage.campaign || "eclipse")} replace />
+        }
+      />
+    </Routes>
   ) : (
     <Login enter={enter} />
   );

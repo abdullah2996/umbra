@@ -20,7 +20,8 @@ test("forecast range", () =>
   sky.stations.forEach((s) =>
     assert.ok(probability(s) > 0 && probability(s) < 1),
   ));
-test("initial distribution", () => assert.equal(infer(sky, [])[0].p, 0.22));
+test("initial distribution", () =>
+  assert.ok(Math.abs(infer(sky, [])[0].p - 0.22) < 1e-12));
 test("plan budget", () => assert.ok(search(sky).cost <= sky.budget));
 test("draft keeps previous state", () => {
   const s = opening(),
