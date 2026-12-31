@@ -36,6 +36,10 @@ export const read = (name: string) =>
 export const sky: Sky = read("sky");
 export const model = read("model");
 export function probability(s: Station) {
+  const valid = (v: number, max: number) =>
+    Number.isFinite(v) && v >= 0 && v <= max;
+  if (!valid(s.cloud, 100) || !valid(s.humidity, 100) || !valid(s.wind, 200))
+    throw new BadRequestException(`Invalid weather reading for ${s.id}`);
   const x = [1, s.cloud / 100, s.humidity / 100, s.wind / 25];
   const z = x.reduce((a, b, i) => a + b * model.w[i], 0);
   return 1 / (1 + Math.exp(-z));
@@ -49,7 +53,7 @@ export function chord(s: Station, h: Body, v: number) {
     end: Math.round((1000 * (s.x + half)) / v),
   };
 }
-export function evaluate(world: Sky, ids: string[]) {
+export function evaluate(world: Sky, ids: string[], forecast = probability) {
   const sites = world.stations.filter((s) => ids.includes(s.id));
   const cost = sites.reduce((n, s) => n + s.cost, 0);
   if (
@@ -70,7 +74,7 @@ export function evaluate(world: Sky, ids: string[]) {
       );
       const zones: Record<string, number> = {};
       for (const s of distinguishing)
-        zones[s.zone] = Math.max(zones[s.zone] ?? 0, probability(s));
+        zones[s.zone] = Math.max(zones[s.zone] ?? 0, forecast(s));
       const p = 1 - Object.values(zones).reduce((m, q) => m * (1 - q), 1);
       const gain = (p * a.weight * b.weight) / (total * total);
       pairs.push({
@@ -91,11 +95,15 @@ function better(a: Plan, b: Plan) {
   if (a.sites.length !== b.sites.length) return a.sites.length < b.sites.length;
   return a.sites.join("\0") < b.sites.join("\0");
 }
-export function search(world: Sky, excluded: string[] = []) {
+export function search(
+  world: Sky,
+  excluded: string[] = [],
+  forecast = probability,
+) {
   const pool = world.stations.filter((s) => !excluded.includes(s.id));
   const plans: Plan[] = [];
   function visit(from: number, ids: string[], cost: number) {
-    if (ids.length) plans.push(evaluate(world, ids));
+    if (ids.length) plans.push(evaluate(world, ids, forecast));
     if (ids.length === world.limit) return;
     for (let i = from; i < pool.length; i++) {
       const s = pool[i];
